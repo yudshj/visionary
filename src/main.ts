@@ -5,8 +5,47 @@
 
 import { App } from './app/app';
 import { setHidden } from './app/dom-elements';
+import type { CameraJsonPreset } from './app/managers';
 import { testONNXModel, runONNXIntegrationTest, runONNXPerformanceTest } from './ONNX';
 import { initOrtEnvironment, getDefaultOrtWasmPaths } from './config/ort-config';
+
+async function loadFirstCamera(url: string): Promise<CameraJsonPreset> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to load camera file: ${response.status} ${response.statusText}`);
+  }
+
+  const cameras = await response.json();
+  if (!Array.isArray(cameras) || cameras.length === 0) {
+    throw new Error('Camera file does not contain any camera entries');
+  }
+
+  return cameras[0] as CameraJsonPreset;
+}
+
+async function applyQueryParameters(app: App): Promise<void> {
+  const params = new URLSearchParams(window.location.search);
+  const modelUrl = params.get('model_url') ?? params.get('load');
+  const cameraUrl = params.get('camera_url');
+  const lockCamera = params.get('lock_camera') === '1';
+
+  if (modelUrl || cameraUrl) {
+    document.querySelector('.ui-container')?.classList.add('hidden');
+  }
+
+  const camera = cameraUrl ? await loadFirstCamera(cameraUrl) : null;
+  if (camera) {
+    app.setCameraFromCameraJson(camera, { lock: lockCamera });
+  }
+
+  if (modelUrl) {
+    await app.loadGaussian(modelUrl);
+  }
+
+  if (camera) {
+    app.setCameraFromCameraJson(camera, { lock: lockCamera });
+  }
+}
 
 // Bootstrap the application when DOM is ready
 window.addEventListener("DOMContentLoaded", () => {
@@ -55,6 +94,8 @@ window.addEventListener("DOMContentLoaded", () => {
       
       console.log('🌟 WebGaussianJS initialized with ONNX support');
       console.log('💡 Try: loadONNXModel(), controlAnimation("start"), setAnimationTime(0.5)');
+
+      return applyQueryParameters(app);
     })
     .catch((err: Error) => {
       // Show error to user

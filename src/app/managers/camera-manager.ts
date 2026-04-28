@@ -3,19 +3,36 @@
  * Handles camera initialization, positioning, and viewport management
  */
 
-import { vec3,vec2, quat, mat4 } from "gl-matrix";
+import { vec3,vec2, quat, mat4, mat3 } from "gl-matrix";
 import { PerspectiveCamera, PerspectiveProjection } from "../../camera/perspective";
 import { IController, ControllerType } from "../../controls/base-controller";
 import { FPSController } from "../../controls/fps-controller";
 import { CameraController } from "../../controls/controller";
 import { PointCloud } from "../../point_cloud";
-import { deg2rad } from "../../utils";
+import { deg2rad, focal2fov } from "../../utils";
+
+export interface CameraJsonPreset {
+  position: number[];
+  rotation: number[][];
+  fx: number;
+  fy: number;
+  width?: number;
+  height?: number;
+  img_width?: number;
+  img_height?: number;
+}
 
 export class CameraManager {
   private camera: PerspectiveCamera | null = null;
   private controller: IController;
   private controllerType: ControllerType = 'fps';
   private canvasElement: HTMLCanvasElement | null = null;
+  private externalCameraPreset: CameraJsonPreset | null = null;
+  private externalCameraLocked = false;
+  private externalCameraHeldUntilInteraction = false;
+  private releaseExternalCameraHandler = () => {
+    this.externalCameraHeldUntilInteraction = false;
+  };
 
   constructor(defaultController: ControllerType = 'orbit') {
     this.controllerType = defaultController;
@@ -70,6 +87,10 @@ export class CameraManager {
       console.warn('⚠️ Camera or canvas not available for reset');
       return;
     }
+
+    this.externalCameraPreset = null;
+    this.externalCameraLocked = false;
+    this.externalCameraHeldUntilInteraction = false;
     
     this.camera = new PerspectiveCamera(
       vec3.fromValues(0, 0, 3),
@@ -90,6 +111,10 @@ export class CameraManager {
   setupCameraForPointCloud(pc: PointCloud): void {
     if (!this.camera || !this.canvasElement) {
       console.warn('⚠️ Camera or canvas not available for point cloud setup');
+      return;
+    }
+
+    if (this.externalCameraPreset) {
       return;
     }
     
@@ -145,22 +170,100 @@ export class CameraManager {
       resized = true;
     }
     
+    this.canvasElement = canvas;
+
+    if (this.camera && resized && this.externalCameraPreset) {
+      this.applyExternalCameraPreset(this.externalCameraPreset, this.externalCameraLocked);
+      return;
+    }
+
     // Update camera projection
     if (this.camera && resized) {
       this.camera.projection.resize([w, h] as any);
       console.log(`📷 Camera resized: ${w}x${h} (dpr: ${dpr.toFixed(2)})`);
     }
-
-    this.canvasElement = canvas;
   }
 
   /**
    * Update camera with controller input
    */
   update(deltaTime: number): void {
+    if (this.externalCameraLocked || this.externalCameraHeldUntilInteraction) {
+      return;
+    }
+
     if (this.camera) {
       this.controller.update(this.camera, deltaTime);
     }
+  }
+
+  /**
+   * Set a COLMAP-style camera preset and derive projection from fx/fy.
+   */
+  setExternalCameraFromIntrinsics(preset: CameraJsonPreset, lockCamera = false): void {
+    this.externalCameraPreset = preset;
+    this.externalCameraLocked = lockCamera;
+    this.externalCameraHeldUntilInteraction = !lockCamera;
+    this.applyExternalCameraPreset(preset, lockCamera);
+  }
+
+  hasExternalCamera(): boolean {
+    return this.externalCameraPreset !== null;
+  }
+
+  private applyExternalCameraPreset(preset: CameraJsonPreset, lockCamera: boolean): void {
+    if (!this.canvasElement) {
+      console.warn('⚠️ Canvas not available for external camera');
+      return;
+    }
+
+    const imageWidth = preset.width ?? preset.img_width ?? this.canvasElement.width;
+    const imageHeight = preset.height ?? preset.img_height ?? this.canvasElement.height;
+    const fovX = focal2fov(preset.fx, imageWidth);
+    const fovY = focal2fov(preset.fy, imageHeight);
+
+    const rotation = mat3.fromValues(
+      preset.rotation[0][0], preset.rotation[0][1], preset.rotation[0][2],
+      preset.rotation[1][0], preset.rotation[1][1], preset.rotation[1][2],
+      preset.rotation[2][0], preset.rotation[2][1], preset.rotation[2][2],
+    );
+    const rotationQ = quat.create();
+    quat.fromMat3(rotationQ, rotation);
+    quat.normalize(rotationQ, rotationQ);
+
+    const currentNear = this.camera?.projection.znear ?? 0.01;
+    const currentFar = this.camera?.projection.zfar ?? 1000.0;
+    this.camera = new PerspectiveCamera(
+      vec3.fromValues(preset.position[0], preset.position[1], preset.position[2]),
+      rotationQ,
+      new PerspectiveProjection(
+        [this.canvasElement.width, this.canvasElement.height],
+        [fovX, fovY],
+        currentNear,
+        currentFar,
+      ),
+    );
+
+    if (!lockCamera && this.controllerType === 'orbit' && this.controller instanceof CameraController) {
+      const cameraToWorld = quat.invert(quat.create(), rotationQ);
+      const forward = vec3.transformQuat(vec3.create(), vec3.fromValues(0, 0, 1), cameraToWorld);
+      vec3.normalize(forward, forward);
+      const center = vec3.scaleAndAdd(vec3.create(), this.camera.positionV, forward, 1);
+      vec3.copy(this.controller.center, center);
+      vec3.set(this.controller.rotation, 0, 0, 0);
+      vec2.set(this.controller.shift, 0, 0);
+      this.controller.scroll = 0;
+    }
+
+    this.canvasElement.removeEventListener('pointerdown', this.releaseExternalCameraHandler);
+    this.canvasElement.removeEventListener('wheel', this.releaseExternalCameraHandler);
+    if (!lockCamera) {
+      this.canvasElement.addEventListener('pointerdown', this.releaseExternalCameraHandler, { once: true });
+      this.canvasElement.addEventListener('wheel', this.releaseExternalCameraHandler, { once: true });
+    }
+
+    this.externalCameraLocked = lockCamera;
+    console.log(`📷 External camera set from fx/fy: fov=[${(fovX * 180 / Math.PI).toFixed(2)}°, ${(fovY * 180 / Math.PI).toFixed(2)}°], lock=${lockCamera}`);
   }
 
   /**

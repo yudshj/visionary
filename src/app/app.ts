@@ -17,6 +17,7 @@ import {
   CameraManager,
   AnimationManager,
   RenderLoop,
+  type CameraJsonPreset,
   type ModelEntry,
   type ModelInfo,
   type LoadingCallbacks,
@@ -430,6 +431,9 @@ export class App {
       // Import PointCloud to check type
       import("../point_cloud").then(({ PointCloud }) => {
         if (modelEntry.pointCloud instanceof PointCloud) {
+          if (this.cameraManager.hasExternalCamera()) {
+            return;
+          }
           this.cameraManager.setupCameraForPointCloud(modelEntry.pointCloud);
         }
       });
@@ -610,6 +614,14 @@ export class App {
    */
   public resetCamera(): void {
     this.cameraManager.resetCamera();
+  }
+
+  /**
+   * Set camera from a dataset camera JSON entry. Projection is derived from
+   * fx/fy and the original image dimensions.
+   */
+  public setCameraFromCameraJson(camera: CameraJsonPreset, options: { lock?: boolean } = {}): void {
+    this.cameraManager.setExternalCameraFromIntrinsics(camera, options.lock ?? false);
   }
   
   /**
